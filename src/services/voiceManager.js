@@ -11,6 +11,7 @@ import {
   deleteTempChannelRecord,
   getAllTempChannels,
   getGuildConfig,
+  getGuildHubByJoinChannel,
   getTempChannel,
   getTempChannelByWaitingRoom,
   removeWaitingRoomMapping,
@@ -221,7 +222,7 @@ function formatChannelName(template, member) {
   return name.slice(0, 100);
 }
 
-async function handleJoinToCreate(newState, guildCfg) {
+async function handleJoinToCreate(newState, guildCfg, hub) {
   const guild = newState.guild;
   const member =
     newState.member ??
@@ -244,7 +245,20 @@ async function handleJoinToCreate(newState, guildCfg) {
   try {
     const triggerChannel = newState.channel;
     const triggerId = newState.channelId;
-    const parentId = guildCfg.categoryId || triggerChannel?.parentId || null;
+    const preferredCategoryId = hub?.categoryId || triggerChannel?.parentId || null;
+    let parentId = triggerChannel?.parentId || null;
+    if (preferredCategoryId) {
+      const cat =
+        guild.channels.cache.get(preferredCategoryId) ??
+        (await guild.channels.fetch(preferredCategoryId).catch(() => null));
+      if (cat?.type === ChannelType.GuildCategory) {
+        parentId = cat.id;
+      } else {
+        console.warn(
+          `[VoiceManager] Configured target category ${preferredCategoryId} not found in ${guild.name}; falling back to trigger channel category.`
+        );
+      }
+    }
 
     const permissionOverwrites = [
       {
@@ -290,7 +304,7 @@ async function handleJoinToCreate(newState, guildCfg) {
     }
 
     const createdChannel = await guild.channels.create({
-      name: formatChannelName(guildCfg.defaultNameTemplate, member),
+      name: formatChannelName(hub?.defaultNameTemplate, member),
       type: ChannelType.GuildVoice,
       parent: parentId,
       permissionOverwrites,
@@ -404,9 +418,10 @@ export async function handleVoiceStateUpdate(oldState, newState) {
     }
   }
 
-  // 3. Joined Join-to-Create trigger
-  if (newId && guildCfg?.joinToCreateChannelId === newId) {
-    await handleJoinToCreate(newState, guildCfg);
+  // 3. Joined a Join-to-Create trigger (supports multiple hubs/categories per guild)
+  const matchedHub = newId ? getGuildHubByJoinChannel(guild.id, newId) : null;
+  if (matchedHub) {
+    await handleJoinToCreate(newState, guildCfg, matchedHub);
     return;
   }
 

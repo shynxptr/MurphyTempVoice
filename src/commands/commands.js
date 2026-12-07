@@ -8,8 +8,12 @@ import {
 import { config } from '../config.js';
 import {
   getGuildConfig,
+  getGuildHubByJoinChannel,
+  getGuildHubs,
   getTempChannel,
+  removeGuildHub,
   setGuildConfig,
+  upsertGuildHub,
 } from '../store.js';
 import { buildInterfacePayload } from '../ui/interfaceBuilder.js';
 import {
@@ -36,31 +40,80 @@ import {
 export const commandBuilders = [
   new SlashCommandBuilder()
     .setName('setup')
-    .setDescription('Setup Murphy Temp Voice category, Join-to-Create channel, and interface panel')
+    .setDescription('Configure Murphy Temp Voice hubs (supports multiple categories)')
     .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
-    .addChannelOption((opt) =>
-      opt
-        .setName('category')
-        .setDescription('Existing category for TempVoice channels (optional)')
-        .addChannelTypes(ChannelType.GuildCategory)
+    .addSubcommand((sub) =>
+      sub
+        .setName('add')
+        .setDescription('Add or update a Join-to-Create hub and its target category')
+        .addChannelOption((opt) =>
+          opt
+            .setName('category')
+            .setDescription('Target category where created voice channels will be placed (optional)')
+            .addChannelTypes(ChannelType.GuildCategory)
+        )
+        .addChannelOption((opt) =>
+          opt
+            .setName('join_channel')
+            .setDescription('Existing Join-to-Create voice channel (optional)')
+            .addChannelTypes(ChannelType.GuildVoice)
+        )
+        .addChannelOption((opt) =>
+          opt
+            .setName('interface_channel')
+            .setDescription('Existing text channel for the interface panel (optional)')
+            .addChannelTypes(ChannelType.GuildText)
+        )
+        .addBooleanOption((opt) =>
+          opt
+            .setName('create_interface')
+            .setDescription('Create/send a 15-button interface panel for this hub (default: true)')
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName('name_template')
+            .setDescription("Default channel name template, e.g. {username}'s VC")
+            .setMaxLength(80)
+        )
     )
-    .addChannelOption((opt) =>
-      opt
-        .setName('interface_channel')
-        .setDescription('Existing text channel for the interface panel (optional)')
-        .addChannelTypes(ChannelType.GuildText)
+    .addSubcommand((sub) =>
+      sub
+        .setName('set-category')
+        .setDescription('Set which category a Join-to-Create channel creates voice channels in')
+        .addChannelOption((opt) =>
+          opt
+            .setName('join_channel')
+            .setDescription('Configured Join-to-Create voice channel')
+            .addChannelTypes(ChannelType.GuildVoice)
+            .setRequired(true)
+        )
+        .addChannelOption((opt) =>
+          opt
+            .setName('category')
+            .setDescription('Target category where created voice channels will be placed')
+            .addChannelTypes(ChannelType.GuildCategory)
+            .setRequired(true)
+        )
     )
-    .addChannelOption((opt) =>
-      opt
-        .setName('join_channel')
-        .setDescription('Existing Join-to-Create voice channel (optional)')
-        .addChannelTypes(ChannelType.GuildVoice)
+    .addSubcommand((sub) =>
+      sub.setName('list').setDescription('List all configured TempVoice hubs and target categories')
     )
-    .addStringOption((opt) =>
-      opt
-        .setName('name_template')
-        .setDescription("Default channel name template, e.g. {username}'s VC")
-        .setMaxLength(80)
+    .addSubcommand((sub) =>
+      sub
+        .setName('remove')
+        .setDescription('Remove a Join-to-Create hub from Murphy Temp Voice config')
+        .addChannelOption((opt) =>
+          opt
+            .setName('join_channel')
+            .setDescription('Join-to-Create voice channel to remove')
+            .addChannelTypes(ChannelType.GuildVoice)
+        )
+        .addStringOption((opt) =>
+          opt
+            .setName('channel_id')
+            .setDescription('Channel ID if the Join-to-Create channel was already deleted')
+            .setMaxLength(32)
+        )
     ),
 
   new SlashCommandBuilder()
@@ -167,15 +220,135 @@ export const commandBuilders = [
     .addSubcommand((sub) => sub.setName('info').setDescription('Show status of your voice channel')),
 ];
 
+function collectSetupPermWarnings(guild, joinCh, category) {
+  const requiredPerms = [
+    ['ViewChannel', PermissionFlagsBits.ViewChannel],
+    ['Connect', PermissionFlagsBits.Connect],
+    ['ManageChannels', PermissionFlagsBits.ManageChannels],
+    ['MoveMembers', PermissionFlagsBits.MoveMembers],
+  ];
+  const me = guild.members.me;
+  const warnings = [];
+
+  if (joinCh) {
+    const joinPerms = joinCh.permissionsFor(me);
+    const missingJoin = requiredPerms
+      .filter(([, flag]) => !joinPerms?.has(flag))
+      .map(([label]) => label);
+    if (missingJoin.length) {
+      warnings.push(`⚠️ Bot missing permissions in <#${joinCh.id}>: **${missingJoin.join(', ')}**`);
+    }
+  }
+
+  if (category) {
+    const catPerms = category.permissionsFor(me);
+    const missingCat = requiredPerms
+      .filter(([, flag]) => !catPerms?.has(flag))
+      .map(([label]) => label);
+    if (missingCat.length) {
+      warnings.push(`⚠️ Bot missing permissions in category <#${category.id}>: **${missingCat.join(', ')}**`);
+    }
+  }
+
+  return warnings;
+}
+
 async function handleSetup(interaction) {
+  const guild = interaction.guild;
+  const sub = interaction.options.getSubcommand();
+
+  if (sub === 'list') {
+    const hubs = getGuildHubs(guild.id);
+    if (!hubs.length) {
+      return interaction.reply({
+        content: 'No TempVoice hubs configured yet. Run `/setup add` to create one.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const lines = hubs.map((h, i) => {
+      const cat = h.categoryId ? `<#${h.categoryId}>` : '_Same as Join channel_';
+      const iface = h.interfaceChannelId ? `<#${h.interfaceChannelId}>` : '_Shared / None_';
+      return (
+        `**${i + 1}.** Join: <#${h.joinToCreateChannelId}> (\`${h.joinToCreateChannelId}\`)\n` +
+        `   • Target Category: ${cat}\n` +
+        `   • Name Template: \`${h.defaultNameTemplate}\`\n` +
+        `   • Interface: ${iface}`
+      );
+    });
+
+    return interaction.reply({
+      content: `**Murphy Temp Voice — Configured Hubs (${hubs.length})**\n\n${lines.join('\n\n')}`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (sub === 'remove') {
+    const joinCh = interaction.options.getChannel('join_channel');
+    const rawId = interaction.options.getString('channel_id')?.trim();
+    const targetId = joinCh?.id || rawId;
+
+    if (!targetId) {
+      return interaction.reply({
+        content: 'Please specify either `join_channel` or `channel_id`.',
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const removed = await removeGuildHub(guild.id, targetId);
+    return interaction.reply({
+      content: removed
+        ? `🗑️ Removed Join-to-Create hub (\`${targetId}\`) from Murphy Temp Voice config.`
+        : `⚠️ No configured hub found for channel ID \`${targetId}\`.`,
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  if (sub === 'set-category') {
+    const joinCh = interaction.options.getChannel('join_channel', true);
+    const category = interaction.options.getChannel('category', true);
+    const existing = getGuildHubByJoinChannel(guild.id, joinCh.id);
+
+    if (!existing) {
+      return interaction.reply({
+        content:
+          `⚠️ <#${joinCh.id}> is not configured as a Join-to-Create hub yet.\n` +
+          `Use \`/setup add join_channel:<#${joinCh.id}> category:${category.name}\` first.`,
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    await upsertGuildHub(guild.id, { ...existing, categoryId: category.id });
+    const permWarnings = collectSetupPermWarnings(guild, joinCh, category);
+
+    return interaction.reply({
+      content:
+        `✅ Updated target category for <#${joinCh.id}>!\n` +
+        `• New voice channels created from <#${joinCh.id}> will now be placed in **${category.name}** (<#${category.id}>).` +
+        (permWarnings.length ? `\n\n${permWarnings.join('\n')}` : ''),
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
+  // sub === 'add'
   await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
-  const guild = interaction.guild;
   let category = interaction.options.getChannel('category');
   let interfaceCh = interaction.options.getChannel('interface_channel');
   let joinCh = interaction.options.getChannel('join_channel');
-  const nameTemplate = interaction.options.getString('name_template') || "{username}'s VC";
+  const createInterface = interaction.options.getBoolean('create_interface') ?? true;
+  const existingHub = joinCh ? getGuildHubByJoinChannel(guild.id, joinCh.id) : null;
+  const nameTemplate =
+    interaction.options.getString('name_template') ||
+    existingHub?.defaultNameTemplate ||
+    "{username}'s VC";
 
+  if (!category && existingHub?.categoryId) {
+    category = await guild.channels.fetch(existingHub.categoryId).catch(() => null);
+  }
+  if (!category && joinCh?.parentId) {
+    category = await guild.channels.fetch(joinCh.parentId).catch(() => null);
+  }
   if (!category) {
     category = await guild.channels.create({
       name: 'Murphy Temp Voice',
@@ -183,7 +356,8 @@ async function handleSetup(interaction) {
     });
   }
 
-  if (!interfaceCh) {
+  let sentMessage = null;
+  if (!interfaceCh && createInterface) {
     interfaceCh = await guild.channels.create({
       name: 'interface',
       type: ChannelType.GuildText,
@@ -207,6 +381,11 @@ async function handleSetup(interaction) {
     });
   }
 
+  if (interfaceCh) {
+    const payload = buildInterfacePayload(guild);
+    sentMessage = await interfaceCh.send(payload);
+  }
+
   if (!joinCh) {
     joinCh = await guild.channels.create({
       name: '➕ Join to Create',
@@ -226,49 +405,27 @@ async function handleSetup(interaction) {
     });
   }
 
-  const requiredPerms = [
-    ['ViewChannel', PermissionFlagsBits.ViewChannel],
-    ['Connect', PermissionFlagsBits.Connect],
-    ['ManageChannels', PermissionFlagsBits.ManageChannels],
-    ['MoveMembers', PermissionFlagsBits.MoveMembers],
-  ];
-  const me = guild.members.me;
-  const joinPerms = joinCh.permissionsFor(me);
-  const catPerms = category.permissionsFor(me);
-  const missingJoin = requiredPerms
-    .filter(([, flag]) => !joinPerms?.has(flag))
-    .map(([label]) => label);
-  const missingCat = requiredPerms
-    .filter(([, flag]) => !catPerms?.has(flag))
-    .map(([label]) => label);
+  const permWarnings = collectSetupPermWarnings(guild, joinCh, category);
 
-  const permWarnings = [];
-  if (missingJoin.length) {
-    permWarnings.push(`⚠️ Bot missing permissions in <#${joinCh.id}>: **${missingJoin.join(', ')}**`);
-  }
-  if (missingCat.length) {
-    permWarnings.push(`⚠️ Bot missing permissions in category <#${category.id}>: **${missingCat.join(', ')}**`);
-  }
-
-  const payload = buildInterfacePayload(guild);
-  const sentMessage = await interfaceCh.send(payload);
-
-  await setGuildConfig(guild.id, {
-    categoryId: category.id,
-    interfaceChannelId: interfaceCh.id,
-    interfaceMessageId: sentMessage.id,
+  await upsertGuildHub(guild.id, {
     joinToCreateChannelId: joinCh.id,
+    categoryId: category.id,
+    interfaceChannelId: interfaceCh?.id ?? existingHub?.interfaceChannelId ?? null,
+    interfaceMessageId: sentMessage?.id ?? existingHub?.interfaceMessageId ?? null,
     defaultNameTemplate: nameTemplate,
   });
 
+  const totalHubs = getGuildHubs(guild.id).length;
+
   await interaction.editReply(
-    `✅ **Murphy Temp Voice** setup complete!\n` +
-      `• Category: <#${category.id}>\n` +
-      `• Interface: <#${interfaceCh.id}>\n` +
+    `✅ **Murphy Temp Voice** hub ${existingHub ? 'updated' : 'added'}! (Total hubs in server: **${totalHubs}**)\n` +
       `• Join to Create: <#${joinCh.id}>\n` +
+      `• Target Category (created VCs): <#${category.id}>\n` +
+      `• Name Template: \`${nameTemplate}\`\n` +
+      `• Interface: ${interfaceCh ? `<#${interfaceCh.id}>` : '_None (using existing shared interface)_'}\n` +
       `• Grace period when empty: **${config.emptyGraceSeconds}s**\n\n` +
       (permWarnings.length ? `${permWarnings.join('\n')}\n\n` : '') +
-      `Use \`/afk-bots add\` (or \`STAY_BOT_IDS\` in \`.env\`) to whitelist your Murphy Music/AFK bot.`
+      `Use \`/setup set-category\` anytime to change which category a Join-to-Create places voice channels into.`
   );
 }
 

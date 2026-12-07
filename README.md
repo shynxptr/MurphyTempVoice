@@ -37,8 +37,11 @@ npm start
 ```
 
 ### 4. Setup di Server Discord
-Jalankan slash command di server:
-- `/setup` — Membuat kategori `Murphy Temp Voice`, channel `#interface` (beserta panel 15 tombol), dan voice channel `➕ Join to Create`.
+Jalankan slash command di server (mendukung **multi-kategori** & banyak hub Join-to-Create dalam 1 server):
+- `/setup add` — Menambah/mengupdate hub Join-to-Create beserta kategori tujuan (`category`), channel Join-to-Create (`join_channel`), panel `#interface` (`interface_channel` / `create_interface`), dan template nama (`name_template`).
+- `/setup set-category` — Mengubah kategori tujuan tempat voice channel baru dibuat untuk suatu `join_channel`.
+- `/setup list` — Melihat semua hub Join-to-Create dan kategori tujuannya di server.
+- `/setup remove` — Menghapus konfigurasi hub Join-to-Create.
 - `/afk-bots add bot:@MurphyMusic` — (Opsional jika belum diisi di `.env`) Menambahkan bot musik/AFK ke whitelist server.
 - `/afk-bots list` — Mengecek daftar bot penjaga yang aktif.
 

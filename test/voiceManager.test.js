@@ -9,6 +9,7 @@ import {
   isChannelOccupied,
   recordRename,
 } from '../src/services/voiceManager.js';
+import { normalizeGuildConfig } from '../src/store.js';
 
 function makeChannel(membersList) {
   const map = new Map();
@@ -75,5 +76,44 @@ test('checkRenameRateLimit blocks 3rd rename within 10 minutes', () => {
   assert.equal(third.allowed, false);
   assert.ok(third.retryAfterSeconds > 0);
   assert.ok(config.emptyGraceSeconds >= 0);
+});
+
+test('normalizeGuildConfig migrates legacy single-hub config and preserves multiple hubs', () => {
+  const legacy = normalizeGuildConfig({
+    categoryId: 'cat-1',
+    interfaceChannelId: 'iface-1',
+    interfaceMessageId: 'msg-1',
+    joinToCreateChannelId: 'jtc-1',
+    defaultNameTemplate: 'Room {username}',
+    stayBotIds: ['bot-1'],
+    allowAnyBotStay: true,
+  });
+
+  assert.equal(legacy.hubs.length, 1);
+  assert.deepEqual(legacy.hubs[0], {
+    joinToCreateChannelId: 'jtc-1',
+    categoryId: 'cat-1',
+    interfaceChannelId: 'iface-1',
+    interfaceMessageId: 'msg-1',
+    defaultNameTemplate: 'Room {username}',
+  });
+  assert.deepEqual(legacy.stayBotIds, ['bot-1']);
+  assert.equal(legacy.allowAnyBotStay, true);
+
+  const multi = normalizeGuildConfig({
+    stayBotIds: [],
+    allowAnyBotStay: false,
+    hubs: [
+      { joinToCreateChannelId: 'jtc-1', categoryId: 'cat-gaming', defaultNameTemplate: '🎮 {username}' },
+      { joinToCreateChannelId: 'jtc-2', categoryId: 'cat-chill' },
+      { joinToCreateChannelId: 'jtc-1', categoryId: 'duplicate-ignored' },
+    ],
+  });
+
+  assert.equal(multi.hubs.length, 2);
+  assert.equal(multi.hubs[0].categoryId, 'cat-gaming');
+  assert.equal(multi.hubs[0].defaultNameTemplate, '🎮 {username}');
+  assert.equal(multi.hubs[1].categoryId, 'cat-chill');
+  assert.equal(multi.hubs[1].defaultNameTemplate, "{username}'s VC");
 });
 
